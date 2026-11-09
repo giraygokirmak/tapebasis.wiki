@@ -12,7 +12,7 @@ pip install -e ".[dev]"
 ## Tests
 
 ```bash
-pytest                      # 182 hermetic tests, no network
+pytest                      # 323 hermetic tests, no network
 pytest -m live              # opt-in: hits real upstreams
 pytest tests/test_reconcile.py -v
 ```
@@ -37,7 +37,13 @@ Finviz page would fail for reasons unrelated to the code.
 | `test_health.py` | Probe verdicts, fingerprints, drift detection, `rate_limits` block |
 | `test_sentiment.py` | Local scoring: direction, neutrality, determinism, aggregation |
 | `test_sentiment_tool.py` | Token-free path, backend switching, no fabricated scores |
+| `test_bloomberg.py` | Symbol mapping, `print_time` from the intraday series, sentinel rejection, the tie-break, declared-delay comparability, single-source envelope |
+| `test_stockanalysis.py` | Quote shaping (epoch-ms conversion, `cl` vs `pd`, extended block), mechanical plus not-carried resolution, transport status mapping |
+| `test_finviz_breakdown.py` | The `income-breakdown` island (statement scale, bank row sets, `converted` axes, absent/ETF cases) and the classification-chip markup |
+| `test_yahoo_shaping.py` | Yahoo `meta` fields that were previously dropped: session open/high/low, volume, company name |
+| `test_extended_hours.py` | Pre/post session volumes from the scanner row, and the Yahoo-session fallback |
 | `test_server.py` | Tool registration, MCP surface |
+| `test_dockerfile.py` | The deployment contract: `tini` as PID 1, the entrypoint argv, `init: true` in compose |
 
 `test_upstream_contract.py` is the file to extend when live probing finds a provider behaving
 surprisingly. Every case in it was found by calling the real upstream and getting something the
@@ -54,6 +60,9 @@ contract did not expect:
 | Session-relative fields | A pre-market Finviz close against a prior-close Yahoo print produced a false `change_percent` conflict, now `not_comparable` |
 | Snapshot row duplication | Yahoo answers `USDJPY=X` with `meta.symbol: JPY=X`; rows must join on the requested ticker |
 | Unrelated screener universes | Ranking independently gave zero shared rows; Finviz is now asked about exactly TradingView's tickers |
+| Finviz chip URL move | The classification chips moved to `/screener/stocks?v=111&f=...`, which silently blanked `sector`/`industry`/`country`/`exchange` on every quote until the parser accepted both spellings |
+| Finviz breakdown scale | The `income-breakdown` island publishes the statement in millions and the segment axes in absolute units; both are now served in one unit with the applied factor stated |
+| Dilution tool answering with revenue | Finviz renders an income statement on the dilution tab for companies it does not model; 29 of 30 large caps got revenue data instead of a stated "no model" |
 
 The drift tests are worth reading too: they corrupt a stored baseline and assert the warning reaches
 an ordinary tool response, proving the monitor is wired into real responses, not just its own
@@ -75,10 +84,13 @@ src/tapebasis/
 ├── tv_access.py          typed access to TradingView's own data
 ├── fv_access.py          typed access to the Finviz provider
 ├── yh_access.py          typed access to the Yahoo Finance provider
+├── bb_access.py          typed access to bloomberg.com (reconciliation leg, curl_cffi)
+├── sa_access.py          typed access to stockanalysis.com (US equities and ETFs)
 ├── catalog.py            tool catalogue (plain data)
 ├── tools_market.py       multi-source tools
 ├── tools_finviz.py       Finviz-only tools
 ├── tools_tradingview.py  TradingView-only tools + combined_analysis
+├── tools_bloomberg.py    Bloomberg-only tools (one provider asked)
 ├── tools_health.py       health + tool map
 └── providers/            provider implementations (TradingView, Finviz)
 ```
@@ -87,13 +99,16 @@ src/tapebasis/
 
 1. **Check which providers can serve it.** Ask every provider that genuinely can. If only one can
    it is a single-source tool, do not fake a comparison.
-2. **Add an accessor** to `tv_access.py` / `fv_access.py` / `yh_access.py` that returns a normalised
-   shape and raises `ProviderError` on failure. Every accessor must go through
-   `ratelimit.limiter(PROVIDER)` so the new call inherits pacing and cooldown.
+2. **Add an accessor** to `tv_access.py` / `fv_access.py` / `yh_access.py` / `sa_access.py` /
+   `bb_access.py` that returns a normalised shape and raises `ProviderError` on failure. Every
+   accessor must go through `ratelimit.limiter(PROVIDER)` so the new call inherits pacing and
+   cooldown.
 3. **Add shapers** to `merge_helpers.py`, pure `dict → dict`, no I/O.
-4. **Add `FieldSpec`s** with `tv_get`, `fv_get` **and** `yh_get` where the provider can supply the
-   field, plus a tolerance. Mark session-relative fields with `max_skew_seconds`.
-5. **Write the tool** in `tools_market.py` using `ask(tv, fv, yh)` + `finalize()`.
+4. **Add `FieldSpec`s** with whichever of `tv_get`, `fv_get`, `yh_get`, `sa_get` and `bb_get` the
+   provider can supply, plus a tolerance. Mark session-relative fields with `max_skew_seconds`,
+   `session_boundary=True` and, when the tool can see the clock, `max_age_seconds`.
+5. **Write the tool** in `tools_market.py` using
+   `ask(tv, fv, yh, sa_fn=sa, bb_fn=bb)` + `finalize()`.
 6. **Register it** in `_TOOLS` and in `catalog.py` with the real provider set.
 7. **Test** with faked providers: all-answer, partial, one-answers, all-fail, a disagreement, and
    a session-skew case.
@@ -113,13 +128,20 @@ reason in the `FieldSpec` or a comment: a future reader will want to know why 12
 ### When readings are not comparable
 
 Do not widen a tolerance to hide a legitimate difference. If two readings are measured against
-different baselines (a day change against a previous close, a session volume), set
-`max_skew_seconds` so the pair is reported as `not_comparable` with the gap, and the field is named in
-`warnings`. Widening the tolerance would report a false agreement; leaving it tight would report a
-false conflict. Neither is true.
+different baselines (a day change against a previous close, a session volume), set the guards
+described in Design Decisions 28: `max_skew_seconds` for distance, `session_boundary` for a roll,
+and `max_age_seconds` against the clock. The pair is then reported as `not_comparable` with the
+reason, and the field is named in `warnings`. Widening the tolerance would report a false agreement;
+leaving it tight would report a false conflict. Neither is true.
 
 Use `require_all_times=True` when a provider does not expose observation times at all: agreement
 cannot be *proven*, so `match` stays `null`.
+
+Use `not_comparable_reason` when the field has no shared definition at all, so no timestamp check can
+help. FX is the case in the code: spot FX has no single official previous close, each provider picks
+its own daily roll, so `change_percent` is reported from every provider but never judged. Do not use
+this to paper over a tolerance you cannot justify: it makes a claim about the field, not about the
+data quality.
 
 ## Adding a single-source tool
 
@@ -129,6 +151,23 @@ marked `NOT_ATTEMPTED`, which is excluded from `errors`.
 If the data originates from a different provider than the one whose dataset you are calling, **label
 the actual origin**. `market_sentiment`'s local path is `FINVIZ` because the headlines are Finviz's
 even though the tool lives in `tools_tradingview.py`.
+
+A provider that can supply an overlapping field belongs in `PROVIDER_ORDER`, even if its feed has a
+known delay. Add the label to `DataProvider`, `PROVIDER_NAMES`, `PROVIDER_MEANING` and
+`ratelimit.LIMITERS`, add its getter to every `FieldSpec` (a missing getter silently removes it from
+the comparison while `ALL` still claims coverage), and give it an entry in `DEFAULT_ORDER` and a
+health probe. The position in `DEFAULT_ORDER` is a statement, not a formality: a live feed should
+outrank a delayed one, and a feed with narrow instrument coverage should sit below a broader one. If
+the feed declares a delay, register it in `reconcile.KNOWN_REPORTING_LAG`: a pair that far apart then
+becomes `not_comparable` with the delay named instead of a false conflict.
+
+Two worked examples: `tools_bloomberg.py` / `bb_access.py` for a delayed leg on its own transport
+(Design Decisions 30), and `sa_access.py` for a plain live leg with a coverage boundary and a
+mechanical symbol rule (Design Decisions 35).
+
+A tool that asks a single provider still returns `SINGLE_SOURCE` by construction: use
+`single(provider, value)` / `envelope(provider=DataProvider.<NAME>)` and add `cross_checked: false` /
+`reconciliation_leg: false`, so the response cannot be mistaken for a reconciled one.
 
 ## House rules
 

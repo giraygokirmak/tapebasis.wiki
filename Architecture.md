@@ -18,16 +18,20 @@
   symbols.resolve()  ──►  one ticker per provider, cached 1 h
       │
       ▼
-  reconcile.ask(tv_fn, fv_fn, yh_fn)  ──►  asyncio.gather, never raises
+  reconcile.ask(tv_fn, fv_fn, yh_fn, sa_fn=sa_fn, bb_fn=bb_fn)  ──►  asyncio.gather, never raises
       │
       ├──► tv_access ──► providers/tradingview/native ──► scanner.tradingview.com
       │                                              └──► data.tradingview.com (ws)
       ├──► fv_access ──► providers/finviz ─────────────► finviz.com (HTML + /api/*)
-      └──► yh_access ──► Yahoo chart API ──────────────► query1.finance.yahoo.com
+      ├──► yh_access ──► Yahoo chart API ──────────────► query1.finance.yahoo.com
+      ├──► sa_access ──► StockAnalysis quote API ─────► stockanalysis.com/api/quotes/s/<t>
+      └──► bb_access ──► curl_cffi (TLS impersonation) ► bloomberg.com/quote/<id>
+
+  tools_bloomberg ──► bb_access (same adapter, one provider asked, so single-source)
       │
       │  every request above goes through ratelimit.limiter(PROVIDER)
       ▼
-  Pair(tv=Attempt, fv=Attempt, yh=Attempt)
+  Pair(tv=Attempt, fv=Attempt, yh=Attempt, sa=Attempt, bb=Attempt)
       │
       ▼
   reconcile.finalize() ──► merge_many() ──► comparisons + per-field fields
@@ -58,10 +62,13 @@ src/tapebasis/
 ├── tv_access.py          typed access to TradingView's own data
 ├── fv_access.py          typed access to the Finviz provider
 ├── yh_access.py          typed access to the Yahoo Finance provider
+├── bb_access.py          typed access to bloomberg.com (reconciliation leg, curl_cffi)
+├── sa_access.py          typed access to stockanalysis.com (US equities and ETFs)
 ├── catalog.py            plain-data tool catalogue (providers + comparison strategy)
 ├── tools_market.py       the 9 multi-source market tools
 ├── tools_finviz.py       the 7 Finviz-only tools
 ├── tools_tradingview.py  TradingView-only tools + combined_analysis
+├── tools_bloomberg.py    the 2 Bloomberg-only tools (one provider asked)
 ├── tools_health.py       tapebasis_health + tapebasis_tool_map
 └── providers/
     ├── tradingview/      provider layer (scanner, chart ws, TA, backtest, …)
@@ -81,6 +88,8 @@ access module and its own upstream:
 | TradingView | `tv_access.py` → `providers/tradingview/native.py` | `scanner.tradingview.com` (quotes, screener), `data.tradingview.com` (chart websocket for OHLCV) |
 | Finviz | `fv_access.py` | `finviz.com` HTML pages and `/api/*` JSON islands |
 | Yahoo Finance | `yh_access.py` | `query1.finance.yahoo.com/v8/finance/chart` |
+| StockAnalysis | `sa_access.py` | `stockanalysis.com/api/quotes/s/<ticker>` |
+| Bloomberg | `bb_access.py` | `bloomberg.com/quote/<id>` and `/markets/rates-bonds`, through `curl_cffi` |
 
 An earlier version of this server had TradingView's price come from Yahoo's chart API. That made the
 two legs the same upstream wearing different labels: a comparison that could only ever agree. The
@@ -102,7 +111,39 @@ Provider code does not import anything from the orchestration layer. That one-wa
 keeps the boundary real rather than decorative. It is why the token-free sentiment fallback lives in
 `tools_tradingview.py` and not inside `marketaux_service.py`.
 
-### `tv_access.py` / `fv_access.py` / `yh_access.py` are adapters, not wrappers
+### Bloomberg is an adapter with one difference: a declared delay
+
+`bb_access.py` is a reconciliation adapter. It is passed to `reconcile.ask` like the others,
+its label is in `PROVIDER_ORDER`, and its readings appear in `comparisons`. Two things needed handling
+rather than exclusion:
+
+- **A declared delay is a comparability boundary.** Its equity and index prints are 15 minutes old by
+  design, so a pair that far apart is reported as `not_comparable` with the delay named, and the
+  adapter is last in `DEFAULT_ORDER` so a delayed page can never win a freshness tie. Its
+  `lastUpdate` is a session sentinel, so `print_time` is derived from the last intraday point and
+  refused when that point does not match the quoted price.
+- **Its own transport.** It is the only adapter that needs `curl_cffi`: the site gates plain HTTP
+  clients on the TLS fingerprint, so it cannot share the `httpx` path the others use. That is also
+  why the health monitor has no probe for it.
+
+`tools_bloomberg.py` reuses the same adapter for the case where only Bloomberg is asked, and marks
+those responses `cross_checked: false` / `reconciliation_leg: false`. See
+[Design Decisions](Design-Decisions) 30.
+
+### StockAnalysis is a plain adapter, with a coverage boundary
+
+`sa_access.py` needs none of Bloomberg's transport work: `stockanalysis.com` answers plain `httpx`
+and advertises a 3 s shared cache, which the per-provider limiter absorbs with a short TTL. What it
+does need is an honest boundary. The quote API serves US equities and ETFs only and has no search
+endpoint, so `symbols.resolve_sa` is a mechanical rule (lowercase the US ticker, a share class as a
+dot) plus a stated *not carried* for every instrument class the route would 404 on. A 404/400 from the
+route is treated as `NoDataError`, not an outage; only a 401/403 or a 5xx is a provider failure.
+
+Its quote surface is the same consolidated tape Yahoo serves, so the pair is weak corroboration
+rather than two independent witnesses. That is documented instead of being presented as extra
+coverage, following the Bloomberg precedent.
+
+### `tv_access.py` / `fv_access.py` / `yh_access.py` / `sa_access.py` are adapters, not wrappers
 
 The providers return different shapes for the same concept: Finviz uses
 `lastVolume`/`openInterest`/`bidPrice`, Yahoo uses `volume`/`openInterest`/`bid`, TradingView's
@@ -140,17 +181,20 @@ which reading a field resolves to. If comparison semantics lived in each tool, `
 `market_indices` would drift apart.
 
 It also owns the distinction between a *disagreement* and a *non-comparison*. `compare_values`
-accepts observation times and a `max_skew_seconds`; a session-relative field whose readings are an
-hour apart is reported as `not_comparable` with the gap in the reason, rather than as a conflict.
-`require_all_times` extends the same principle: if a provider reports no print time at all, the match
-cannot be *proven*, so it is not asserted.
+accepts observation times plus guards (`max_skew_seconds`, `session_boundary`, `max_age_seconds`);
+a session-relative field whose readings cannot be shown to describe the same observation is reported
+as `not_comparable` with the reason, rather than as a conflict. `require_all_times` extends the same
+principle: if a provider reports no print time at all, the match cannot be *proven*, so it is not
+asserted. `not_comparable_reason` covers the remaining case where no timestamp check helps: a field
+with no shared definition, such as an FX day change, which is reported from every provider and never
+judged.
 
 ### `freshness.py` decides *which* number
 
 Resolving to a single value needs a tie-break that is defensible, not arbitrary. `freshness.py`
 parses each provider's **print** timestamp, TradingView's `update_time` epoch, Yahoo's
-`regularMarketTime` epoch, Finviz's rendered `"Nov 03 • 3:59 PM ET"`, into UTC and hands the newest
-one to `reconcile.py`.
+`regularMarketTime` epoch, Finviz's rendered `"Nov 03 • 3:59 PM ET"` and StockAnalysis's `ts` epoch
+milliseconds, into UTC and hands the newest one to `reconcile.py`.
 
 Print time, not fetch time: a quote fetched a second ago can still carry yesterday's close, so
 ordering by fetch time would select whichever provider answered last, which says nothing about which

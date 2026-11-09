@@ -2,11 +2,14 @@
 
 Every provider depends on things that can move without notice: Finviz's HTML class names and
 unversioned `/api/*` JSON islands, TradingView's scanner POST schema and chart websocket protocol,
-and Yahoo's chart API shape.
+Yahoo's chart API shape, and StockAnalysis's quote API envelope.
 
 A provider that catches its own exception looks healthy from the outside. So the monitor probes each
 upstream **independently of the provider code paths**: it can fail even when every tool call
 succeeds, and that failure is the signal.
+
+The probe set covers every reconciliation leg that can be probed over HTTP: TradingView, Finviz,
+Yahoo and StockAnalysis. Bloomberg is a leg too, but it cannot be probed, see below.
 
 ## Probes
 
@@ -20,6 +23,17 @@ succeeds, and that failure is the signal.
 | `yahoo.chart_api` | YAHOO | `chart.result[0].meta` and `chart.result[0].timestamp` present for an equity |
 | `yahoo.chart_fx` | YAHOO | the FX resolution path still answers (`EURUSD=X`) |
 | `yahoo.chart_crypto` | YAHOO | the crypto resolution path still answers (`BTC-USD`) |
+| `sa.quote_api` | SA | `data.p` present in `/api/quotes/s/aapl` |
+
+Bloomberg has **no probe**, deliberately. Its site gates plain HTTP clients on the TLS fingerprint:
+`httpx` receives a 403 robot page whatever headers it sends, while `curl_cffi` with a specific
+impersonation version gets 200. A probe built on `httpx` would therefore report `DOWN` on a perfectly
+healthy provider. The same asymmetry blocks a meaningful probe on the `curl_cffi` path, because the
+monitor's contracts are HTTP-level ones. Instead, `bloomberg_quote` / `bloomberg_markets` report the
+failure they actually hit (`UPSTREAM_BLOCKED`, `SCHEMA_DRIFT`, `NOT_CONFIGURED` when `curl_cffi` is
+missing), and the tool response is the availability signal. `tapebasis_tool_map` names Bloomberg in
+`providers_answered` and warns that it is the one provider with no probe, so the gap is stated rather
+than implied.
 
 The two extra Yahoo probes exist because the FX and crypto ticker conventions are separate
 assumptions. A probe that only checked `AAPL` would keep reporting `OK` while `EURUSD=X` silently
@@ -107,21 +121,32 @@ Returns per-probe status, message, fingerprint, and whether the result matches t
 
 ```jsonc
 {
-  "providers": ["TRADINGVIEW", "FINVIZ", "YAHOO"],
+  "providers": { "TRADINGVIEW": "OK", "FINVIZ": "OK", "YAHOO": "OK", "SA": "OK" },
   "degraded": false,
   "issues": [ ... ],
   "rate_limits": {
     "TRADINGVIEW": { "min_interval_s": 0.5, "max_inflight": 2, "cooling_down_s": 0.0,
                      "block_streak": 0, "cached_entries": 12 },
+    "FINVIZ": { "min_interval_s": 0.35, "max_inflight": 2, "cooling_down_s": 0.0,
+                "block_streak": 0, "cached_entries": 9 },
     "YAHOO": { "min_interval_s": 1.0, "max_inflight": 1, "cooling_down_s": 4.7,
-               "block_streak": 1, "cached_entries": 3 }
+               "block_streak": 1, "cached_entries": 3 },
+    "SA": { "min_interval_s": 0.5, "max_inflight": 2, "cooling_down_s": 0.0,
+            "block_streak": 0, "cached_entries": 5 },
+    "BLOOMBERG": { "min_interval_s": 10.0, "max_inflight": 1, "cooling_down_s": 0.0,
+                   "block_streak": 0, "cached_entries": 1 }
   }
 }
 ```
 
-A positive `cooling_down_s` means a provider is in its post-`429` pause right now; that is usually
-the explanation for a response that suddenly went single-source. Use `refresh=True` when you suspect
-drift but the cache has not rolled over.
+`BLOOMBERG` appears under `rate_limits` but not under `providers`: it is paced like any other
+upstream, and it is not probed. A positive `cooling_down_s` there means the bot wall answered 403 and
+the provider paused itself, which explains both a `bloomberg_*` response that came back `NONE` with
+`UPSTREAM_BLOCKED` and a `TIMEOUT` error on the Bloomberg leg of `stock_quote`.
+
+A positive `cooling_down_s` means a provider is paused right now: after a `429`, or after the
+Bloomberg bot wall answered 403. That is usually the explanation for a response that suddenly went
+single-source. Use `refresh=True` when you suspect drift but the cache has not rolled over.
 
 ## Probe health vs. request health
 
@@ -133,6 +158,7 @@ particular request rate-limited". Those are separate diagnostics:
 | A provider silently stopped contributing | `errors` (codes) + `rate_limits` (`cooling_down_s`) |
 | A provider answers but fields are missing | probe `DRIFT` for that provider |
 | Everything is `NONE` | DNS/network first, then `tapebasis_health(refresh=True)` |
+| `bloomberg_*` returns `NONE` / `UPSTREAM_BLOCKED` | there is no probe: check the next `bloomberg_*` call, and `rate_limits.BLOOMBERG.cooling_down_s` |
 
 ## Resetting a baseline
 

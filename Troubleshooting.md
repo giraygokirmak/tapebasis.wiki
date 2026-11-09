@@ -4,7 +4,7 @@ Symptom → cause → fix.
 
 ---
 
-## `data_provider` is `TRADINGVIEW`, `FINVIZ` or `YAHOO`, not `ALL`
+## `data_provider` is `TRADINGVIEW`, `FINVIZ`, `YAHOO`, `SA` or `BLOOMBERG`, not `ALL`
 
 **Cause:** at least one provider failed or timed out for this call, so coverage is incomplete.
 
@@ -20,7 +20,12 @@ Symptom → cause → fix.
 | `NOT_CONFIGURED` | Feature needs a token | Add `MARKETAUX_API_TOKEN`, or ignore: the data is still served |
 
 A single-source response is **not** a failure. The data is served and labelled; the notice says it is
-not corroborated.
+not corroborated. `BLOOMBERG` here means only Bloomberg answered (the `bloomberg_*` tools ask that one
+provider), not that Bloomberg is excluded from `ALL`: in `stock_quote` / `stock_prices` it is a full
+leg, and its failures appear as ordinary `errors` entries. A `TIMEOUT` from that leg is the 15-minute
+delay plus 10 s pacing hitting `TAPEBASIS_BLOOMBERG_QUOTE_DEADLINE`; the other readings are still
+valid; the Bloomberg sections below cover the rest. `SA` behaves the same way: it is a leg, so its
+failure is an ordinary error, while an instrument it does not carry is `NOT_ATTEMPTED`, not a failure.
 
 **Also check `providers_answered`.** `ALL` means every provider that was asked answered, which can be
 only some of them. If a provider is missing from that list and there is no matching `errors` entry,
@@ -71,12 +76,14 @@ rm ~/.tapebasis/health_state.json     # only after fixing the parser
 3. Compare against `tolerance_pct` for that field.
 4. Within tolerance → `match: true`, no warning. Normal.
 5. Beyond tolerance → `match: false`, named in `notice` and `warnings`.
-6. `match: null` with `not_comparable: true` → the readings describe different sessions, so they were
-   not judged at all.
+6. `match: null` with `not_comparable: true` → the readings were not judged at all. The reason in
+   `pairs[].not_comparable` says which: different session dates, a print past the age ceiling, no
+   print time to prove the observation, a declared feed delay (Bloomberg's 15 minutes), or a field
+   with no shared definition (FX day change).
 
 **Check `sources` before assuming a bug.** Each label names the upstream that leg actually called:
-TradingView's scanner, finviz.com, and query1.finance.yahoo.com. A closed market should agree to the
-cent; an intraday read legitimately will not.
+TradingView's scanner, finviz.com, query1.finance.yahoo.com, stockanalysis.com and bloomberg.com. A
+closed market should agree to the cent; an intraday read legitimately will not.
 
 If a mismatch is systematic on one field, the tolerance may be wrong. See
 [Development § Choosing a tolerance](Development#choosing-a-tolerance).
@@ -87,11 +94,49 @@ If a mismatch is systematic on one field, the tolerance may be wrong. See
 
 **Expected**, and not a defect. Those fields are measured against the previous close of the session
 the print belongs to. Finviz mid-session and Yahoo at the prior close answer two different questions,
-so the pair is excluded from the agreement decision with the hour gap recorded in
+so the pair is excluded from the agreement decision with the reason recorded in
 `pairs[].not_comparable`.
 
-The price itself is still compared, because a price stays comparable across minutes. If you need a
-like-for-like day change, compare providers whose `freshness` timestamps are within the hour.
+The price is compared when the prints are close enough to be the same observation; past that window
+it is reported as `not_comparable` too, with the gap in minutes. A price points at an instant, so two
+prints 20 minutes apart are two observations and their difference is the market moving. If you need a
+like-for-like day change, compare providers whose `freshness` timestamps share a session date and are
+within 15 minutes of each other.
+
+On FX this is permanent, not a timing accident: spot FX has no single official previous close, so
+`change_percent` is never compared there. The reading from every provider is still reported.
+
+---
+
+## `bloomberg_quote` returns a price that differs from `stock_quote`
+
+**Expected.** Bloomberg's equity pages are delayed (`exchangeDelay` is `15 Minutes`), so its print is
+older by design. `stock_quote` already asks Bloomberg and compares it: when its print is a delay length
+away from the others, the pair is reported as `not_comparable` with that reason instead of being
+counted as agreement or as a conflict. The single `price` comes from the newest print, and Bloomberg is
+last in the tie-break order, so it never wins one.
+
+Read `exchange_delay` and `print_time` in the `bloomberg_quote` payload before quoting it. If
+`print_time` is null, the intraday series did not end at the quoted price and the response says so in
+`print_time_missing_reason`; that is deliberate, because a timestamp describing a different number is
+not a print time.
+
+---
+
+## `bloomberg_*` returns `NONE` or `UPSTREAM_BLOCKED`
+
+**Cause:** bloomberg.com answered 403.
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `UPSTREAM_BLOCKED` | The anti-bot wall, usually after a burst | Wait; the provider pauses itself (`rate_limits.BLOOMBERG.cooling_down_s`) |
+| `NOT_CONFIGURED` | `curl_cffi` is not installed | `pip install curl_cffi`; the site rejects plain HTTP clients on the TLS fingerprint |
+| `SCHEMA_DRIFT` | The page no longer carries `__NEXT_DATA__` | Treat like any other upstream drift |
+| `NO_DATA` | Bloomberg has no quote for that id | Check the id spelling (`AAPL:US`, `SPX:IND`, `EURUSD:CUR`) |
+
+Bloomberg is deliberately not probed by the health monitor: an `httpx` probe gets a 403 robot page
+from a healthy provider, so it would report a false outage. The tool response itself is the
+availability signal, and `rate_limits.BLOOMBERG` shows whether it is cooling down.
 
 ---
 
@@ -159,7 +204,10 @@ explicit valence is the fix. Use a **float**: VADER adds valences arithmetically
 **Cause:** one provider hit its HTTP timeout and the others' data still went out. The fan-out waits
 for every leg, so latency is the slowest one.
 
-Tuning: lower `FINVIZ_TIMEOUT` to fail faster, at the cost of losing slow-but-valid answers.
+Tuning: lower `FINVIZ_TIMEOUT` (default 25 s) or `TAPEBASIS_SA_TIMEOUT` (default 20 s) to fail faster,
+at the cost of losing slow-but-valid answers. Bloomberg's leg is already bounded by
+`TAPEBASIS_BLOOMBERG_QUOTE_DEADLINE` (12 s), so it becomes a stated `TIMEOUT` instead of holding the
+whole response.
 
 ---
 
@@ -200,6 +248,29 @@ docker compose logs --tail=100 tapebasis
 
 ---
 
+## Container accumulates `<defunct>` processes
+
+**Cause:** the server is PID 1 and Python does not reap children. Docker starts the `HEALTHCHECK`
+and every `docker exec` inside the container's PID namespace with a parent outside it, so those
+processes are reparented to PID 1 and stay as zombies when nothing calls `wait()`.
+
+**Diagnose:**
+
+```bash
+docker top tapebasis -o pid,stat,cmd | head
+docker exec tapebasis ps -eo pid,stat,comm | awk '$2 ~ /Z/'
+```
+
+**Fix:** run under an init. The image already does (its entrypoint is `tini --`), and
+`docker-compose.yml` sets `init: true`. If you built your own image without `tini`, add
+`--init` to `docker run`, or `init: true` to the compose service.
+
+Zombies are not why the container restarts, but a PID 1 that ignores `SIGTERM` turns every stop
+into the 10 s kill timeout and then a hard `SIGKILL`; `tini` forwards the signal so shutdown stays
+graceful.
+
+---
+
 ## `ModuleNotFoundError: tapebasis`
 
 The package is not installed in the interpreter the MCP client uses.
@@ -224,11 +295,12 @@ derived (`explicit`, `alias`, `search`, `none`).
 | `BRK.B` ↔ `BRK-B` | Normalised automatically |
 | `^GSPC` ↔ `SPX` ↔ `SP:SPX` | Aliased to `SPX` |
 | `RUT` vs `IWM` | Index vs its ETF: **different instruments**, never aliased |
-| `XAUUSD` (spot gold) | TradingView `OANDA:XAUUSD` only. Yahoo has no spot pair (`XAUUSD=X` is a 404) and Finviz does not carry it |
-| `BTCUSD` | TradingView `BITSTAMP:BTCUSD`, Yahoo `BTC-USD`; Finviz has no crypto |
-| `EURUSD` | TradingView `FX:EURUSD`, Yahoo `EURUSD=X`; Finviz has no FX |
-| `SPX` / `DJI` | Finviz has no per-ticker index page (`/stock?t=SPX` is a 404, and `COMP` there is Compass Inc). Use `market_indices` |
-| Non-US (`.IS`, `.CA`) | TradingView only, unless Yahoo or Finviz happens to list it |
+| `XAUUSD` (spot gold) | TradingView `OANDA:XAUUSD` and Bloomberg `XAUUSD:CUR`. Yahoo has no spot pair (`XAUUSD=X` is a 404), and Finviz and StockAnalysis do not carry it |
+| `BTCUSD` | TradingView `BITSTAMP:BTCUSD`, Yahoo `BTC-USD`, Bloomberg `XBTUSD:CUR`; Finviz and StockAnalysis have no crypto |
+| `EURUSD` | TradingView `FX:EURUSD`, Yahoo `EURUSD=X`, Bloomberg `EURUSD:CUR`; Finviz and StockAnalysis have no FX |
+| `SPX` / `DJI` | Finviz has no per-ticker index page (`/stock?t=SPX` is a 404, and `COMP` there is Compass Inc), and StockAnalysis's quote API has no index route. Use `market_indices` |
+| Non-US (`.IS`, `.CA`) | TradingView only, unless Yahoo or Finviz happens to list it; StockAnalysis's quote API is US-only |
+| `BRK-B` | StockAnalysis spells it `brk.b`; the dash is converted mechanically |
 
 A resolution of `none` is not an outage: it means the provider genuinely has no such instrument, and
 its `note` says so. That is why a `NONE` resolution never appears in `errors`.

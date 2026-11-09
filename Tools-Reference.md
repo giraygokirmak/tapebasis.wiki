@@ -1,6 +1,6 @@
 # Tools Reference
 
-33 tools. `providers` is the tool's **possible** provider set, not a promise about any single call:
+35 tools. `providers` is the tool's **possible** provider set, not a promise about any single call:
 an individual response can degrade to fewer providers if some fail. The per-call truth is always that
 response's `data_provider` plus its `providers_answered`.
 
@@ -18,19 +18,57 @@ Quote plus fundamentals snapshot for any instrument class, equity, index, FX, co
 
 | | |
 | --- | --- |
-| Providers | TradingView scanner · Finviz quote page · Yahoo chart API |
-| Compared | price, change %, previous close, volume, 52-week high/low, P/E, RSI(14) |
-| Tolerances | price/prev-close/52w 0.5 % · change % 2 % · P/E 2 % · RSI 5 % · volume 1 % |
-| Session-relative | change %, previous close, volume (`max_skew_seconds = 3600`) |
+| Providers | TradingView scanner · Finviz quote page · Yahoo chart API · StockAnalysis quote API · Bloomberg quote page |
+| Compared | price, change %, previous close, volume, session open/high/low, 52-week high/low, P/E, RSI(14) |
+| Tolerances | price/prev-close/52-week/session range 0.5 % · change % 2 % · P/E 2 % · RSI 5 % · volume 1 % |
+| Observation guards | price, change %, previous close, volume, session high/low/open: `max_skew_seconds = 900` and same US/Eastern session date; change %, volume and the session range also carry an 8 h age ceiling |
+| Declared delay | Bloomberg's 15-minute equity/index delay is itself a comparability boundary: a pair that far apart is `not_comparable`, with the delay named |
+| Never compared | change % on FX, where no shared previous close exists (reported from every provider) |
 
 Each compared field resolves to one value, the newest print, while every reading stays in
 `comparisons`. Finviz-only material rides along, labelled per field in `fields`: the 84-field
-fundamentals snapshot, company profile, peers, and the after-hours print. `resolutions` records the
-ticker each provider was asked for.
+fundamentals snapshot, company profile, peers, the after-hours print, the classification chips
+(`sector`, `industry`, `country`, `market_cap_class`, `exchange`, `etf_type`) and the
+`income_breakdown` island. `resolutions` records the ticker each provider was asked for.
 
-Because symbols are resolved per provider, `XAUUSD` reaches `OANDA:XAUUSD` on TradingView, is
-correctly reported as not carried by Yahoo and Finviz, and the response is `TRADINGVIEW` /
-`SINGLE_SOURCE` rather than `NONE`.
+`day_open` comes from TradingView, Yahoo and StockAnalysis: Finviz has no Open row and Bloomberg's
+page carries one only sometimes, so the field is compared where both sides publish it rather than
+against a provider that never had it. `feed_mode` (`streaming`, `delayed_streaming_900`) states the
+scanner's own delay, the same fact Bloomberg's `exchange_delay` reports for its leg. `pe_ratio` has no
+StockAnalysis getter: its quote API carries price, range, volume and the 52-week range, and P/E lives
+on a separate stock page this tool does not fetch.
+
+#### `income_breakdown` (a field of `stock_quote`)
+
+The Finviz "Revenue & Expenses Breakdown" table and the product / region / segment revenue split ship
+as a JSON island on the quote page `stock_quote` already fetched, so reading it costs no extra
+request. It is not a separate tool: it is served inside `stock_quote`'s payload as
+`income_breakdown`, labelled `FINVIZ` per field.
+
+`statement` holds up to two fiscal years of revenue, gross profit, operating income, net income and
+the expense lines between them. Its amounts are published in millions and are scaled to absolute
+currency units here; `statement.scale_applied` states the factor, and `statement.currency` the unit.
+Bank filers swap the row set (interest income, loan loss provision, non-interest expense) and have no
+`Total Revenue` row, which is served as it arrives.
+
+`revenue.axes` holds up to three annual series: `products_and_services`, `regions` and `segment`. Which
+exist varies by company, and their meaning is company-specific (Apple's `segment` is geographic,
+NVIDIA's is operating segments), so the keys stay as Finviz sends them. Each axis carries `unit` and
+`converted`; `converted: true` means Finviz FX-converted the amounts into the filing currency. An ETF
+has no island at all, so the field is `null` and the quote is unaffected.
+
+Because symbols are resolved per provider, `XAUUSD` reaches `OANDA:XAUUSD` on TradingView and
+`XAUUSD:CUR` on Bloomberg, is correctly reported as not carried by Yahoo, Finviz and StockAnalysis,
+and the response is `ALL` over the two that answered rather than `NONE`.
+
+Bloomberg and StockAnalysis are asked in parallel like the others, so `providers_answered` can hold
+every label and `comparisons[].values` every reading. Bloomberg's delayed print is bounded two ways:
+it is last in the freshness tie-break, and a pair a delay length apart is reported as
+`not_comparable` instead of as a disagreement. `exchange_delay` / `print_time` ride along in `data`,
+so the delay is visible without reading the comparison detail. StockAnalysis covers US equities and
+ETFs only, so it is `NOT_ATTEMPTED` for indices, FX, crypto, commodities and foreign listings; its
+price surface is the same consolidated tape Yahoo serves, so that pair is weak corroboration. Its
+extended-hours block rides along as `stockanalysis_extended_hours`.
 
 ### `stock_prices`
 
@@ -39,7 +77,14 @@ Bulk quotes for a ticker list.
 Each row carries its own `data_provider`, `providers_answered` and an `agrees` flag, one ticker can
 be `ALL` while another is single-source or `NONE` in the same response. Multi-source rows also carry
 `price_source` (whose print the single `price` came from) and their own `comparisons` and `freshness`
-blocks. Rows where every provider came up empty carry a `misses` map explaining why.
+blocks. Rows where every provider came up empty carry a `misses` map explaining why. The FX day
+change is reported but never compared, exactly as in `stock_quote`.
+
+Bloomberg is asked about at most four tickers per call (`TAPEBASIS_BLOOMBERG_BATCH_MAX`), because its
+page path is paced at 10 s per request. The rest are listed in `warnings` and are not counted as
+Bloomberg-answered for those rows: coverage stays truthful per row. StockAnalysis is asked about every
+ticker: its pacing absorbs a short list, so it needs no cap, and a symbol it does not carry is
+recorded as `NOT_ATTEMPTED` for that row.
 
 ### `stock_screener`
 
@@ -71,7 +116,7 @@ S&P 500, Dow, Nasdaq Composite, Russell 2000, IWM and VIX levels, keyed by canon
 
 Each level resolves by the same newest-print rule as a quote, and levels are only compared between
 providers whose prints share a session. A provider that has rolled into the next session is *newer*
-not wrong; its level is the one shown, and the one-hour-skew guard keeps yesterday's close from being
+not wrong; its level is the one shown, and the session-date guard keeps yesterday's close from being
 reported as a data conflict.
 
 Finviz quotes indices only through its indices feed, not a per-ticker page, `/stock?t=SPX` is a 404
@@ -113,9 +158,12 @@ from TradingView's calendar). The two are not the same fact and are never confla
 ### `stock_extended_hours`
 
 Pre-/post-market price from every independent source that publishes one: TradingView's
-`premarket_*`/`postmarket_*` scanner columns, Finviz's after-hours print, and Yahoo's 1-minute
-extended-hours candles. The after-hours reading is compared at 0.5 %; each provider's raw reading
-stays in `after_hours_readings`.
+`premarket_*`/`postmarket_*` scanner columns, Finviz's after-hours print, Yahoo's 1-minute
+extended-hours candles, and StockAnalysis's extended-hours block. The after-hours reading is compared
+at 0.5 %; each provider's raw reading stays in `after_hours_readings`. Each session block carries the
+session's `volume` when the feed reports one, so a pre-market print can be told apart from a single
+lot. StockAnalysis's block is also served whole as `stockanalysis_extended_hours`, next to
+`stockanalysis_regular_close`.
 
 ### `technical_analysis`
 
@@ -172,7 +220,7 @@ those legs are marked `NOT_ATTEMPTED`, which is **not** an error and is excluded
 | `stock_peers` | Peer-group companies | No provider has a curated peer list |
 | `stock_why_moving` | Narrative explainer for a price move | Finviz editorial feed |
 | `stock_chart` | Rendered PNG candlestick chart | TradingView produces text analysis, not images |
-| `stock_dilution` | Dilution risk model (share count, float, cash runway) | Finviz dilution dataset |
+| `stock_dilution` | Dilution risk model (share count, float, cash runway) | Finviz only models dilution-prone companies; others return `NONE` with that reason |
 | `stock_screener_filters` | Finviz screener filter catalogue | Finviz's proprietary filter vocabulary |
 
 ### `market_sentiment`
@@ -219,6 +267,45 @@ Yahoo. It is the scan/analysis endpoints that are TradingView-only.
 
 ---
 
+## Bloomberg-only (2)
+
+These tools ask Bloomberg and nobody else, so their responses are single-source by construction:
+`data_provider: BLOOMBERG`, `cross_checked: false`, `reconciliation_leg: false`. The provider itself
+is a full leg of `stock_quote` / `stock_prices`, where it is asked in parallel and its readings
+appear in `comparisons`. What these two tools add is Bloomberg's own quote page and its market board.
+
+| Tool | Capability | Notes |
+| --- | --- | --- |
+| `bloomberg_quote` | Bloomberg's own quote page for one instrument | `print_time` from the last intraday point, never `lastUpdate`; `exchange_delay` states the delay |
+| `bloomberg_markets` | Index levels, government benchmark yields, commodities, FX | The only source here of a government yield curve; the board has no per-instrument print time, so nothing is aged or ordered |
+
+### `bloomberg_quote`
+
+For a corroborated price use `stock_quote`, which asks Bloomberg too and compares it. Use this when
+the caller wants Bloomberg's reading specifically, or a figure only Bloomberg publishes.
+
+| | |
+| --- | --- |
+| Providers | `bloomberg.com/quote/<id>` HTML, `__NEXT_DATA__` payload |
+| Compared | nothing: this tool asks one provider |
+| Delay | `exchangeDelay` (15 Minutes on equities), echoed as `exchange_delay` / `is_exchange_delayed` |
+| Print time | `priceMovements1Day[-1].dateTime`, and only when that point's value matches the quoted price |
+| Never used | `lastUpdate`, a session sentinel (`...T01:00:00Z`) that is later than the real print |
+
+`print_time: null` with `print_time_missing_reason` is the honest answer when the intraday series
+ends somewhere other than the quoted price: a timestamp describing a different number is not a print
+time. Symbols resolve through a curated alias table (`SPX` to `SPX:IND`, `EURUSD` to `EURUSD:CUR`,
+`BRK.B` to `BRK/B:US`), because Bloomberg answers a bad id with a 403 bot page rather than a 404.
+
+### `bloomberg_markets`
+
+The board carries 20 rows on one page: index levels, ten government benchmark yields, crude, gold and
+FX. The yield curve is the capability no other provider here publishes. There is no per-instrument
+print time on the board, so the response says so and no reading is aged or ordered. Treat every level
+as a snapshot, not a live tape.
+
+---
+
 ## Ops (2)
 
 | Tool | Purpose |
@@ -233,7 +320,7 @@ Yahoo. It is the scan/analysis endpoints that are TradingView-only.
 | You want | Use | Multi-source? |
 | --- | --- | --- |
 | One stock's price and fundamentals | `stock_quote` | Yes, on the quote fields |
-| A crypto or FX quote | `stock_quote` | Yes where both carry it |
+| A crypto or FX quote | `stock_quote` | Yes where both carry it (FX day change excepted) |
 | Many stocks' prices | `stock_prices` | Per row |
 | A market scan | `stock_screener` | On price, per row |
 | Index levels | `market_indices` | Yes |
@@ -241,6 +328,8 @@ Yahoo. It is the scan/analysis endpoints that are TradingView-only.
 | How the market feels | `market_sentiment` | No (single-source by nature) |
 | Options positioning | `stock_options_chain` | On volume/OI |
 | Filings, ownership, peers | `stock_filings`, `stock_ownership`, `stock_peers` | No |
+| Government bond yields | `bloomberg_markets` | No, Bloomberg-only |
+| Bloomberg's own quote reading | `bloomberg_quote` | No: one provider asked, delay-labelled |
 | Crypto / futures scans | `crypto_*`, `futures_*` | No |
 | Strategy validation | `stock_backtest`, `stock_backtest_compare` | Yes, two OHLCV feeds |
 | Everything about one stock | `combined_analysis` | Price leg only |

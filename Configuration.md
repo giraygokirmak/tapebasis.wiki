@@ -25,8 +25,8 @@ See [Health Monitor](Health-Monitor).
 ## Rate limiting (every provider)
 
 Every upstream is undocumented and rate-limited by its owner, so **every** request (TradingView
-scanner, TradingView chart websocket, Finviz HTML/JSON, Yahoo chart API) passes through a
-per-provider limiter ([`ratelimit.py`](https://github.com/giraygokirmak/tapebasis/blob/main/src/tapebasis/ratelimit.py)).
+scanner, TradingView chart websocket, Finviz HTML/JSON, Yahoo chart API, StockAnalysis quote API,
+Bloomberg quote pages) passes through a per-provider limiter ([`ratelimit.py`](https://github.com/giraygokirmak/tapebasis/blob/main/src/tapebasis/ratelimit.py)).
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -39,6 +39,19 @@ per-provider limiter ([`ratelimit.py`](https://github.com/giraygokirmak/tapebasi
 | `TAPEBASIS_YAHOO_MIN_INTERVAL` | `1.0` | Minimum seconds between Yahoo request starts |
 | `TAPEBASIS_YAHOO_MAX_INFLIGHT` | `1` | Max concurrent Yahoo requests |
 | `TAPEBASIS_YAHOO_MAX_RETRIES` | `2` | Retries per Yahoo request |
+| `TAPEBASIS_SA_MIN_INTERVAL` | `0.5` | Minimum seconds between StockAnalysis request starts |
+| `TAPEBASIS_SA_MAX_INFLIGHT` | `2` | Max concurrent StockAnalysis requests |
+| `TAPEBASIS_SA_MAX_RETRIES` | `2` | Retries per StockAnalysis request |
+| `TAPEBASIS_SA_TIMEOUT` | `20` | stockanalysis.com HTTP timeout (s) |
+| `TAPEBASIS_SA_CACHE_TTL` | `20` | Quote cache lifetime (s); the upstream advertises a 3 s shared cache |
+| `TAPEBASIS_BLOOMBERG_MIN_INTERVAL` | `10.0` | Minimum seconds between Bloomberg request starts |
+| `TAPEBASIS_BLOOMBERG_MAX_INFLIGHT` | `1` | Max concurrent Bloomberg requests |
+| `TAPEBASIS_BLOOMBERG_MAX_RETRIES` | `1` | Retries per Bloomberg request |
+| `TAPEBASIS_BLOOMBERG_IMPERSONATE` | `chrome124` | Browser fingerprint `curl_cffi` presents; `chrome` and `chrome131` are refused |
+| `TAPEBASIS_BLOOMBERG_TIMEOUT` | `30` | bloomberg.com HTTP timeout (s) |
+| `TAPEBASIS_BLOOMBERG_CACHE_TTL` | `60` | Bloomberg page cache lifetime (s) |
+| `TAPEBASIS_BLOOMBERG_QUOTE_DEADLINE` | `12.0` | Longest `stock_quote` waits for its Bloomberg leg before recording a `TIMEOUT` |
+| `TAPEBASIS_BLOOMBERG_BATCH_MAX` | `4` | Tickers per `stock_prices` call asked of Bloomberg |
 
 Some behaviours are not configurable, because they are safety properties rather than tuning knobs:
 
@@ -50,9 +63,21 @@ Some behaviours are not configurable, because they are safety properties rather 
 - **A per-process gate.** Limiter state is process-local; running several containers multiplies the
   effective request rate.
 
-Yahoo is paced slowest (`1.0 s`, one at a time) because it starts answering `429` after a short burst
-and stays angry for a while. Raising concurrency or lowering the interval increases throughput at the
+Yahoo is paced slowly (`1.0 s`, one at a time) because it starts answering `429` after a short burst
+and stays angry for a while. Bloomberg is paced slowest of all (`10 s`, one at a time): its HTML path
+tolerated five requests 10 s apart, while its separate API bucket burned after about ten rapid calls
+and stayed 403 for minutes. Raising concurrency or lowering an interval increases throughput at the
 cost of a block that outlasts the burst.
+
+Because that pace is slow, the quote tools bound the cost instead of hiding it:
+`TAPEBASIS_BLOOMBERG_QUOTE_DEADLINE` turns a queued or blocked leg into a stated `TIMEOUT` while the
+other readings still go out, and `TAPEBASIS_BLOOMBERG_BATCH_MAX` caps how many tickers one
+`stock_prices` call asks Bloomberg about, naming the rest in `warnings`.
+
+StockAnalysis sits in the middle (`0.5 s`, two at a time): it fronts its API with Cloudflare and
+advertises a 3 s shared cache, so a normal pace is fine, while a burst from one IP is still punished.
+Its quote leg needs no batch cap for that reason, and `TAPEBASIS_SA_CACHE_TTL` absorbs the duplicate
+questions of one agent turn without ever serving a price a live feed would disagree with.
 
 Current limiter state (`min_interval_s`, `max_inflight`, `cooling_down_s`, `block_streak`,
 `cached_entries`) is reported by `tapebasis_health` and `GET /health` under `rate_limits`.
@@ -72,7 +97,7 @@ Finviz's quote data is scraped from rendered HTML, so a short cache keeps prices
 more upstream requests. `FINVIZ_CACHE_TTL=30` is a deliberate middle ground.
 
 `FINVIZ_TIMEOUT=25` is a fail-fast ceiling: the fan-out waits for the slowest leg, so a hanging Finviz
-sets the latency of a response that the other two providers could have answered in a second.
+sets the latency of a response that the other providers could have answered in a second.
 
 ## TradingView provider layer
 
@@ -127,6 +152,13 @@ TAPEBASIS_FINVIZ_MIN_INTERVAL=0.35
 TAPEBASIS_FINVIZ_MAX_INFLIGHT=2
 TAPEBASIS_YAHOO_MIN_INTERVAL=1.0
 TAPEBASIS_YAHOO_MAX_INFLIGHT=1
+TAPEBASIS_SA_MIN_INTERVAL=0.5
+TAPEBASIS_SA_MAX_INFLIGHT=2
+TAPEBASIS_SA_CACHE_TTL=20
+TAPEBASIS_BLOOMBERG_MIN_INTERVAL=10.0
+TAPEBASIS_BLOOMBERG_MAX_INFLIGHT=1
+TAPEBASIS_BLOOMBERG_QUOTE_DEADLINE=12.0
+TAPEBASIS_BLOOMBERG_BATCH_MAX=4
 
 # Optional: licensed news + sentiment
 # MARKETAUX_API_TOKEN=
