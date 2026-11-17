@@ -60,6 +60,7 @@ asks them all, compares, and tells the agent what it is holding.
 | [Configuration](Configuration) | Every environment variable |
 | [Docker](Docker) | Standalone image, compose, volumes, healthcheck |
 | [Development](Development) | Tests, layout, adding a tool |
+| [Releasing](Releasing) | Version checks, package smoke tests, OIDC setup and gated publication |
 | [Troubleshooting](Troubleshooting) | Symptom → cause → fix |
 | [Design Decisions](Design-Decisions) | Non-obvious choices and the reasons behind them |
 
@@ -289,11 +290,11 @@ Details: [Getting Started](Getting-Started) · [Docker](Docker).
 
 ## Note on labelling
 
-Every provider is asked for its own data: TradingView from `scanner.tradingview.com` and its chart
-websocket, Finviz from `finviz.com` HTML and JSON islands, Yahoo from `query1.finance.yahoo.com`,
+Every provider is asked for its own data: TradingView from `scanner.tradingview.com`, its analyst
+forecast page and its chart websocket, Finviz from `finviz.com` HTML and JSON islands, Yahoo from `query1.finance.yahoo.com`,
 StockAnalysis from `stockanalysis.com/api/quotes`, Bloomberg from `bloomberg.com` quote pages and its
-market board. Nothing is proxied through another provider, and `sources` records the upstream each
-leg used.
+market board. Nothing is proxied through another provider. `sources` records the primary quote
+upstream each leg used; the auxiliary forecast URL is at `analyst_targets.TRADINGVIEW.source`.
 
 Where a capability exists on only some providers, that is stated, not simulated: options chains come
 from Finviz and Yahoo (TradingView contributes only the underlying price), backtests run twice on

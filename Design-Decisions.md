@@ -1237,6 +1237,75 @@ normalized change and closed-session status.
 
 **Consequence:** `is_current: false` after 04:00 ET remains an ordinary closed-overnight observation,
 not an outage. The premarket reading and its comparison stay available independently.
+---
+
+## 59. Release publication is downstream of the tested artifact
+
+**Decision:** main tests and package checks never publish. A version tag must match every distribution
+and registry version, and the built wheel, sdist, npm tarball and image receive real install or startup
+smoke checks. One `release` environment gates all publication. The approved job uses those artifacts
+with checksum verification, publishing PyPI, npm and GHCR in sequence, then the MCP Registry after the
+packages resolve. Main has no moving image publication and no independent tag image publisher bypasses
+this gate.
+
+**Why:** a tag string, a green unit test, or a successfully built file alone does not prove the code
+being released. Independent publication workflows allow a later registry to ship after an earlier
+smoke test or upload failed. Rebuilding after approval also loses the correspondence between tested
+bytes and published bytes.
+
+**Boundary:** registry uploads cannot form one transaction. If a later upload fails, an earlier upload
+can remain visible. The pipeline stops instead of pretending a rollback occurred. Its fix is reviewed
+deliberately, generally with a new version rather than different bytes carrying an already used one.
+
+---
+
+## 60. Publishing identity is short-lived; npm bootstraps once
+
+**Decision:** PyPI, npm and the MCP Registry use GitHub OIDC in the protected `release` publish job.
+No persistent PyPI, npm or MCP Registry token is configured in CI. The PyPI pending publisher can
+create the first project. npm cannot be configured as a trusted publisher before its package exists,
+so its first public upload is an explicit maintainer operation with interactive two-factor
+authentication before the release tag. A set release-environment variable then lets the tag job verify
+that exact existing version instead of uploading it twice. Registry version and SHA-512 integrity must
+match the tested artifact; the marker alone never skips or replaces a package. Subsequent npm releases
+use `release.yml`, the `release` environment and Node.js 24 with its bundled npm CLI, which satisfies
+npm's minimum CLI requirement for trusted publishing.
+
+**Why:** a persistent CI token is unnecessary ongoing account exposure. The pending-publisher difference
+between registries matters: assuming they both support pre-creation OIDC would guarantee a failed first
+npm release, or tempt a permanent token fallback merely to bypass account provisioning. The MCP Registry
+namespace needs no separate registry account: its `github-oidc` login proves the workflow's repository
+identity and permits the matching `io.github.giraygokirmak/tapebasis` namespace.
+
+**Consequence:** registry availability and account provisioning are release prerequisites, not CI
+successes claimed in advance. `server.json`, the npm and PyPI ownership markers and the OCI ownership
+label support verified MCP Registry publication after package uploads. `uvx tapebasis` always runs the
+Python server; npm supplies only its launcher, not a separate implementation.
+
+---
+
+## 61. Partial release recovery is main-only and MCP-only
+
+**Decision:** a failed tag run is never retried. Recovery uses `workflow_dispatch` on `main` with
+`recover_source_run` and `recover_tag` inputs, gated by a separate `release-recovery` environment.
+The recovery job skips new main validation and artifacts. It requires the original tag run's passing
+validation and build, plus its started protected publish job. It validates the source run's tag,
+commit and artifact digest, downloads the exact tested artifacts, and verifies PyPI, npm, and GHCR
+content match those artifacts. It can only publish missing MCP Registry metadata; it cannot upload
+packages or modify container images. If any package registry differs or is missing, the job stops.
+The source bootstrap supplies the required npm bootstrap marker in the `release-recovery` environment.
+GitHub Contents API base64 wrapping and ordinary ZIP files without Unix file-type bits are supported;
+invalid encoding, path traversal, symlinks, missing members and checksum differences remain fatal.
+
+**Why:** retrying a failed tag run reuses the old tag's YAML and risks duplicate uploads or overwriting
+existing packages with different bytes. A main-only recovery path allows fixing workflow bugs without
+moving tags or rebuilding artifacts. Restricting recovery to MCP metadata prevents accidental package
+modification during incident response.
+
+**Boundary:** recovery requires the original tag's artifacts to be intact and unexpired. If the tag
+artifacts are missing or damaged, recovery cannot proceed; a new tag with a new version is required.
+The `release-recovery` environment must be configured with main-only deployment restrictions and
+reviewer approval to prevent unauthorized registry changes.
 
 ---
 
@@ -1259,8 +1328,38 @@ so a failed primary leg does not suppress or rebrand the aggregated news.
 
 ---
 
+## 62. Analyst counts retain their provider and population
+
+**Decision:** `stock_quote` exposes provider-specific `analyst_targets` outside `data`, and compares
+only the shared `price_target_average`. TradingView's count of analysts offering one-year targets and
+its count of analysts rating the stock in the past three months are separate fields. Finviz's visible
+`AnalystRatings` island supplies a distinct visible-firm count together with its rating rows, an
+`includes_previous_ratings` marker and its date. These are different populations and never form an
+agreement verdict or a combined count. Finviz's count does not claim to measure the contributors to
+its average target.
+
+**Why:** reading only Finviz's snapshot drops its analyst block because `Target Price` and `Recom` are
+the only analyst snapshot fields. Reading only TradingView's scanner omits the target-estimate count:
+the scanner returns null for `price_target_estimates_num`, while the forecast page publishes it. Live
+AAPL reads on 17 November 2026 produced 16 distinct Finviz firms in 20 visible rating rows, 39
+TradingView target-estimate contributors and 50 TradingView rating contributors. Neither Finviz's
+firm count nor TradingView's rating count can substitute for its target-estimate population.
+
+The displayed average of 348.52 in Finviz and 348.519916 in TradingView is compared at 0.1 % tolerance,
+which accommodates Finviz's rounding. Agreement of these web properties is not proof of independent
+analyst or editorial coverage.
+
+**Consequence:** Finviz's derivation is auditable rather than an unexplained integer. TradingView's two
+population definitions remain visible at the point of use. Its forecast page is an auxiliary request,
+not another primary quote provider: a failure adds an `analyst_forecasts` capability error without
+changing `data_provider` or primary provider coverage, and no other provider's count replaces the
+missing one. The independently selected price target in `data` still has one source per decision 36.
+
+---
+
 ## Related
 
 - [Architecture](Architecture): how these decisions are implemented
 - [Response Contract](Response-Contract): the observable result
+- [Releasing](Releasing): account setup and the release procedure
 - [Development](Development): house rules derived from these decisions

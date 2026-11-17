@@ -44,6 +44,17 @@ own `data_provider`, `providers_answered`, `errors` and technical `provider_call
 failure can therefore return `NONE` while real news remains available. If the Finviz editorial leg
 fails, `stock_why_moving` keeps `data: null` and exposes its independent news only at top level.
 
+**Provider-specific analyst targets stay outside `data`.** `stock_quote` compares
+`price_target_average` between TradingView and Finviz at 0.1 % tolerance, accommodating Finviz's
+rounding. Its top-level `analyst_targets` block instead retains each provider's own figures: a
+TradingView one-year `price_target_estimate_count` is distinct from its past-three-month
+`rating_analyst_count`, and Finviz's `rating_firm_count` counts distinct firms in its shorter visible
+ratings table, not contributors to its average target. Finviz also exposes its `rating_action_count`,
+`includes_previous_ratings`, `as_of` and source `ratings`. Counts do not form agreement, consensus or
+independent editorial verification. TradingView's auxiliary forecast-page failure adds an error with
+`detail.capability: analyst_forecasts` but does not change primary quote coverage or `data_provider`;
+a missing forecast count remains null.
+
 News `providers_answered` means providers that supplied at least one valid headline, not merely a
 successful HTTP response. `provider_calls.answered` preserves the lower-level call result. Stories
 are newest first, defaulting to 10 and capped at 50 on request. Unknown publication times sort last
@@ -420,6 +431,7 @@ readings are not flagged over rounding noise.
 | session open/high/low | 0.5 % | Same session, different print moments; open is compared only where both sides publish it |
 | P/E | 2 % | Rounding in the Finviz snapshot |
 | RSI(14) | 5 % (floor 0.5) | Different lookback windows |
+| average analyst target | 0.1 % | Finviz rounds its displayed mean target; provider-specific analyst counts are not compared |
 | volume | 1 % | Intraday accumulation timing |
 | index level | 0.5 % | Same index, different print times |
 | VIX level | 3 % | A volatility gauge that moves percent-level within a minute |

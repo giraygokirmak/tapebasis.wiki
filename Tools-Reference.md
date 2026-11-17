@@ -19,15 +19,15 @@ Quote plus fundamentals snapshot for any instrument class, equity, index, FX, co
 | | |
 | --- | --- |
 | Providers | TradingView scanner · Finviz quote page · Yahoo chart API · StockAnalysis quote API · Bloomberg quote page |
-| Compared | price, change %, previous close, volume, session open/high/low, 52-week high/low, P/E, RSI(14) |
-| Tolerances | price/prev-close/52-week/session range 0.5 % · change % 2 % · P/E 2 % · RSI 5 % · volume 1 % |
+| Compared | price, change %, previous close, volume, session open/high/low, 52-week high/low, P/E, RSI(14), average analyst price target |
+| Tolerances | price/prev-close/52-week/session range 0.5 % · change % 2 % · P/E 2 % · RSI 5 % · volume 1 % · average target 0.1 % to accommodate Finviz's rounding |
 | Observation guards | price, change %, previous close, volume, session high/low/open: `max_skew_seconds = 900` and same US/Eastern session date; change %, volume and the session range also carry an 8 h age ceiling |
 | Declared delay | Bloomberg's 15-minute equity/index delay is itself a comparability boundary: a pair that far apart is `not_comparable`, with the delay named |
 | Never compared | change % on FX, where no shared previous close exists (reported from every provider) |
 
 Each compared field resolves to one value, the newest print, while every reading stays in
-`comparisons`. Finviz-only material rides along, labelled per field in `fields` (each descriptor's
-`source` is FINVIZ): the 84-field
+`comparisons`. Finviz-only material rides along, labelled per field in `fields` (these listed
+extras each have `source: FINVIZ`): the 84-field
 fundamentals snapshot, company profile, peers, the after-hours print, the classification chips
 (`sector`, `industry`, `country`, `market_cap_class`, `exchange`, `etf_type`) and the
 `income_breakdown` island. `resolutions` records the ticker each provider was asked for.
@@ -43,7 +43,34 @@ Symbol resolution only decides who can be asked. Once a symbol resolves, an empt
 remains a visible `NO_DATA` error; it is not reclassified as `NOT_ATTEMPTED` merely because the
 symbol is absent from that provider's payload.
 
-`data.session` (also at the envelope level) names the window `data.price` is a print from:
+#### `analyst_targets` (provider-labelled metadata of `stock_quote`)
+
+The average analyst target is compared as `price_target_average` at 0.1 % tolerance, which accommodates
+Finviz's rounding. For AAPL on 17 November 2026, TradingView returned `348.519916` and Finviz returned
+`348.52`, the same displayed average at different precision. Agreement between those web properties is
+not evidence of independent editorial or analyst coverage.
+
+`analyst_targets` is outside `data`, with a TradingView block when its scanner answers and a Finviz
+block when its quote page answers. Other primary quote providers have no supplied analyst block. It
+never replaces the count from one provider with another's:
+
+* TradingView's scanner supplies its average target, rating mean and rating count. Its forecast page
+  separately supplies `price_target_estimate_count`, the analysts offering one-year price forecasts,
+  and `rating_analyst_count`, those giving stock ratings in the past three months. The scanner returns
+  null for the estimate-count field, so the page's `price_target_estimates_num` is read explicitly; it
+  is not inferred from recommendation buckets. The currency comes from the scanner.
+* Finviz's snapshot contains only `Target Price` and `Recom`, respectively the mean target and mean
+  recommendation. The visible `AnalystRatings` island on the same already-fetched page supplies the
+  target, recommendation, rating list and distinct `rating_firm_count`, with repeated firm actions
+  collapsed. Its `rating_action_count`, `includes_previous_ratings` flag, `as_of` date and source rows
+  expose the derivation. This shorter visible firm list is neither the number of analysts behind its
+  average target nor proof that TradingView's larger populations contradict it.
+
+A failed TradingView forecast page is an `analyst_forecasts` capability error, not a primary quote
+failure. Scanner data and any successful Finviz analyst block remain available, and the absent forecast
+count stays null. Analyst counts do not join a consensus or an agreement verdict.
+
+The `session` key in `data` and at the envelope level names the window `data.price` is a print from:
 `pre_market`, `regular`, `post_market` or `overnight`, and `data.price_field` names the provider field it
 was read from. Each provider's live print is resolved before comparison, because the obvious price field
 goes stale the moment the regular session ends:

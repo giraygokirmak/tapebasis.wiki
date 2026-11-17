@@ -84,9 +84,11 @@ rm ~/.tapebasis/health_state.json     # only after fixing the parser
    print time to prove the observation, a declared feed delay (Bloomberg's 15 minutes), or a field
    with no shared definition (FX day change).
 
-**Check `sources` before assuming a bug.** Each label names the upstream that leg actually called:
-TradingView's scanner, finviz.com, query1.finance.yahoo.com, stockanalysis.com and bloomberg.com. A
-closed market should agree to the cent; an intraday read legitimately will not.
+**Check `sources` before assuming a bug.** Each label names the primary quote upstream that leg
+actually called: TradingView's scanner, finviz.com, query1.finance.yahoo.com, stockanalysis.com and
+bloomberg.com. The auxiliary forecast URL, when fetched, is instead recorded at
+`analyst_targets.TRADINGVIEW.source`. A closed market should agree to the cent; an intraday read
+legitimately will not.
 
 If a mismatch is systematic on one field, the tolerance may be wrong. See
 [Development § Choosing a tolerance](Development#choosing-a-tolerance).
@@ -108,6 +110,20 @@ within 15 minutes of each other.
 
 On FX this is permanent, not a timing accident: spot FX has no single official previous close, so
 `change_percent` is never compared there. The reading from every provider is still reported.
+
+---
+
+## `stock_quote` reports an `analyst_forecasts` capability error
+
+The primary quote can remain available while TradingView's auxiliary forecast page is unavailable.
+Check `errors` for its typed code and `detail.capability`; this does not change `data_provider` or the
+primary `providers_answered`. Scanner and Finviz analyst values remain visible, and
+`price_target_estimate_count` stays null rather than using a rating count or another provider's firms.
+
+A readable but missing or unrecognized forecast block is `NO_DATA`, not a zero count. Finviz's
+`rating_firm_count` measures distinct firms in its visible ratings rows, not mean-target contributors.
+TradingView's one-year target-estimate and three-month rating analyst counts are different populations.
+They cannot repair each other's missing values or create an analyst-count consensus.
 
 ---
 
