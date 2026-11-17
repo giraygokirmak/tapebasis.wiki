@@ -5,7 +5,7 @@ violate by accident.
 
 ---
 
-## 1. Seven provider states, not two
+## 1. Eight provider states, not two
 
 **Decision:** `ALL` / `TRADINGVIEW` / `FINVIZ` / `YAHOO` / `SA` / `BLOOMBERG` / `NONE`, never a
 boolean like `verified: true`.
@@ -257,15 +257,16 @@ silent switch from licensed to locally-computed numbers would misrepresent the o
 
 ## 19. News sources were evaluated for independence, not just availability
 
-**Decision:** keep Finviz as the news spine; use Yahoo as the second free leg and Marketaux as the
-optional licensed one; score sentiment locally.
+**Decision:** merge valid stories directly from Finviz, Yahoo and the optional licensed Marketaux
+feed, with no primary feed hiding a newer story from another. Score the separate sentiment leg
+locally when licensed entity sentiment is unavailable. The original source evaluation follows.
 
 **Why:** candidate feeds were tested live and rejected on concrete grounds:
 
 | Candidate | Rejected because |
 | --- | --- |
 | Nasdaq RSS (`rssoutbound?symbol=`) | Does not actually filter by symbol, `THYAO.IS` and `BTC-USD` returned identical items |
-| Yahoo `/v1/finance/search` as a *primary* news spine | `Disallow: /` in robots.txt and a brittle feed; kept only as a secondary leg behind Finviz |
+| Yahoo `/v1/finance/search` as a *primary* news spine | `Disallow: /` in robots.txt and a brittle feed; never a spine, but its valid headlines join the independently requested merged feed |
 | Yahoo RSS feeds | User-Agent sensitive, browser UA got `429`, Windows UA got `200`; too brittle to depend on |
 | Google News RSS | 100 items and genuinely independent, but article links are unresolvable Google redirects and `/rss/` is not in its robots allow-list |
 | Reddit / StockTwits | Blocked (`403`) from this network |
@@ -1236,75 +1237,25 @@ normalized change and closed-session status.
 
 **Consequence:** `is_current: false` after 04:00 ET remains an ordinary closed-overnight observation,
 not an outage. The premarket reading and its comparison stay available independently.
----
-
-## 59. Release publication is downstream of the tested artifact
-
-**Decision:** main tests and package checks never publish. A version tag must match every distribution
-and registry version, and the built wheel, sdist, npm tarball and image receive real install or startup
-smoke checks. One `release` environment gates all publication. The approved job uses those artifacts
-with checksum verification, publishing PyPI, npm and GHCR in sequence, then the MCP Registry after the
-packages resolve. Main has no moving image publication and no independent tag image publisher bypasses
-this gate.
-
-**Why:** a tag string, a green unit test, or a successfully built file alone does not prove the code
-being released. Independent publication workflows allow a later registry to ship after an earlier
-smoke test or upload failed. Rebuilding after approval also loses the correspondence between tested
-bytes and published bytes.
-
-**Boundary:** registry uploads cannot form one transaction. If a later upload fails, an earlier upload
-can remain visible. The pipeline stops instead of pretending a rollback occurred. Its fix is reviewed
-deliberately, generally with a new version rather than different bytes carrying an already used one.
 
 ---
 
-## 60. Publishing identity is short-lived; npm bootstraps once
+## 59. News consensus is provider corroboration, not independent verification
 
-**Decision:** PyPI, npm and the MCP Registry use GitHub OIDC in the protected `release` publish job.
-No persistent PyPI, npm or MCP Registry token is configured in CI. The PyPI pending publisher can
-create the first project. npm cannot be configured as a trusted publisher before its package exists,
-so its first public upload is an explicit maintainer operation with interactive two-factor
-authentication before the release tag. A set release-environment variable then lets the tag job verify
-that exact existing version instead of uploading it twice. Registry version and SHA-512 integrity must
-match the tested artifact; the marker alone never skips or replaces a package. Subsequent npm releases
-use `release.yml`, the `release` environment and Node.js 24 with its bundled npm CLI, which satisfies
-npm's minimum CLI requirement for trusted publishing.
-
-**Why:** a persistent CI token is unnecessary ongoing account exposure. The pending-publisher difference
-between registries matters: assuming they both support pre-creation OIDC would guarantee a failed first
-npm release, or tempt a permanent token fallback merely to bypass account provisioning. The MCP Registry
-namespace needs no separate registry account: its `github-oidc` login proves the workflow's repository
-identity and permits the matching `io.github.giraygokirmak/tapebasis` namespace.
-
-**Consequence:** registry availability and account provisioning are release prerequisites, not CI
-successes claimed in advance. `server.json`, the npm and PyPI ownership markers and the OCI ownership
-label support verified MCP Registry publication after package uploads. `uvx tapebasis` always runs the
-Python server; npm supplies only its launcher, not a separate implementation.
-
----
-
-## 61. Partial release recovery is main-only and MCP-only
-
-**Decision:** a failed tag run is never retried. Recovery uses `workflow_dispatch` on `main` with
-`recover_source_run` and `recover_tag` inputs, gated by a separate `release-recovery` environment.
-The recovery job skips new main validation and artifacts. It requires the original tag run's passing
-validation and build, plus its started protected publish job. It validates the source run's tag,
-commit and artifact digest, downloads the exact tested artifacts, and verifies PyPI, npm, and GHCR
-content match those artifacts. It can only publish missing MCP Registry metadata; it cannot upload
-packages or modify container images. If any package registry differs or is missing, the job stops.
-The source bootstrap supplies the required npm bootstrap marker in the `release-recovery` environment.
-GitHub Contents API base64 wrapping and ordinary ZIP files without Unix file-type bits are supported;
-invalid encoding, path traversal, symlinks, missing members and checksum differences remain fatal.
-
-**Why:** retrying a failed tag run reuses the old tag's YAML and risks duplicate uploads or overwriting
-existing packages with different bytes. A main-only recovery path allows fixing workflow bugs without
-moving tags or rebuilding artifacts. Restricting recovery to MCP metadata prevents accidental package
-modification during incident response.
-
-**Boundary:** recovery requires the original tag's artifacts to be intact and unexpired. If the tag
-artifacts are missing or damaged, recovery cannot proceed; a new tag with a new version is required.
-The `release-recovery` environment must be configured with main-only deployment restrictions and
-reviewer approval to prevent unauthorized registry changes.
+**Decision:** the news merge matches a new provider item against an existing
+story by same_url, then same_title, then a Jaccard threshold of 0.55 over at
+least four significant shared tokens. If a feed already contributed to the
+story and the new item matches, the duplicate is counted under
+`duplicates_collapsed` and dropped. Consensus requires
+`provider_count >= 2`, never a single-provider duplicate, and is labelled
+with `consensus_kind: provider_corroboration` so a downstream agent cannot
+read it as independent editorial verification. The merged list reorders by
+`published_at`, with unknown timestamps sorted last. The default limit of 10,
+with requested limits clamped to 1 through 50, is a cap on real unique stories,
+not a target to fill, and a shortfall carries
+an explicit `shortfall_reason`. Sentiment or editorial providers keep their
+primary provenance, and the embedded `data.news` block carries its own labels
+so a failed primary leg does not suppress or rebrand the aggregated news.
 
 ---
 
@@ -1312,5 +1263,4 @@ reviewer approval to prevent unauthorized registry changes.
 
 - [Architecture](Architecture): how these decisions are implemented
 - [Response Contract](Response-Contract): the observable result
-- [Releasing](Releasing): account setup and the release procedure
 - [Development](Development): house rules derived from these decisions

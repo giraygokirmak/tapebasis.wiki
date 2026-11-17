@@ -38,7 +38,8 @@ Finviz page would fail for reasons unrelated to the code.
 | `test_tools_merge.py` | also: the live print replaces the stale regular field, and a row's price, change and previous close describe one session |
 | `test_health.py` | Probe verdicts, fingerprints, drift detection, `rate_limits` block |
 | `test_sentiment.py` | Local scoring: direction, neutrality, determinism, aggregation |
-| `test_sentiment_tool.py` | Token-free path, backend switching, no fabricated scores |
+| `test_sentiment_tool.py` | Token-free path, backend switching, no fabricated scores, separate news provenance |
+| `test_symbol_news.py` | News matching and consensus, Finviz clocks, newest-first limits and all news-bearing tool integrations |
 | `test_bloomberg.py` | Symbol mapping, `print_time` from the intraday series, sentinel rejection, the tie-break, declared-delay comparability, single-source envelope |
 | `test_stockanalysis.py` | Quote shaping (epoch-ms conversion, `cl` vs `pd`, extended block), mechanical plus not-carried resolution, transport status mapping |
 | `test_finviz_breakdown.py` | The `income-breakdown` island (statement scale, bank row sets, `converted` axes, absent/ETF cases) and the classification-chip markup |
@@ -47,28 +48,8 @@ Finviz page would fail for reasons unrelated to the code.
 | `test_extended_hours.py` | Pre/post volumes, Yahoo's native overnight header fields and cookie/crumb renewal, two-provider same-occurrence comparison, historical prints, and visible secondary errors |
 | `test_quote_socket.py` | TradingView `qsd` delta merging, deadline and receive error behavior, empty-result caching, and rate-limit conversion |
 | `test_server.py` | Tool registration, MCP surface |
-| `test_dockerfile.py` | The deployment contract: `tini` as PID 1, the entrypoint argv, `init: true` in compose, MCP image label |
-| `test_packaging.py` | Real wheel/sdist build and isolated installation, MCP stdio smoke, uvx and npm tarball checks |
-| `test_release_metadata.py` | Version, tag, registry, lockfile, launcher and previous-ref validation |
-| `smoke_test.py` | Installed-package initialize and tools-list exchange through a real MCP stdio client |
-| `test_quality_gate.py` | The gate's own documentation checks, against a temporary repository |
-| `test_git_context.py` | A real pre-push hook and wiki child push in a linked worktree, with parent Git bindings and two local remotes |
-
-Tests that create temporary git repositories give those fixtures an empty `core.hooksPath`, an
-isolated `HOME`, no system git configuration, and no `GIT_*` repository bindings inherited from a
-parent git hook. The documentation and release checkers apply the same isolation to their child Git
-commands while retaining the caller's other configuration. Their `ROOT` therefore selects both the
-files and the repository history under inspection. This prevents recursive hook execution and changes
-no hook or safety check in the real repository.
-
-The pre-push hook first resolves its source checkout, then removes the repository bindings listed by
-`git rev-parse --local-env-vars` before running the quality gate. This keeps the nested wiki clone,
-commit and push in the wiki repository rather than the source checkout. Other environment values,
-including credential and proxy settings, remain intact. The wiki sync stamp lives under the real Git
-directory reported by `git rev-parse --git-dir`, which also works when `.git` is a linked-worktree
-marker file. `test_git_context.py` exercises that actual flow with stdin ref records, parent Git
-bindings, a temporary source remote and a temporary wiki remote. It checks that neither source HEAD
-changes, the wiki receives only its page commit, and the stamp contains the synchronized wiki tree.
+| `test_dockerfile.py` | The deployment contract: `tini` as PID 1, the entrypoint argv, `init: true` in compose |
+| `test_quality_gate.py` | The gate's own documentation checks against a temporary repository, isolated from an outer Git hook's `GIT_*` environment |
 
 `test_upstream_contract.py` is the file to extend when live probing finds a provider behaving
 surprisingly. Every case in it was found by calling the real upstream and getting something the
@@ -104,6 +85,7 @@ src/tapebasis/
 ├── sessions.py           session classification + which print is the live one
 ├── ratelimit.py          per-provider pacing, shared cooldown, TTL cache
 ├── merge_helpers.py      pure payload shapers
+├── news.py              symbol news merging, per-story consensus and duplicate collapsing
 ├── sentiment.py          token-free headline scoring
 ├── symbols.py            dynamic per-provider symbol resolution
 ├── health.py             upstream probes, fingerprints, drift state
@@ -232,9 +214,8 @@ elsewhere.
 
 A push also mirrors `docs/wiki/` into the wiki repository, so the published pages
 cannot lag behind the repository. The mirror is skipped while `docs/wiki/` is
-identical to the last synced tree, which is recorded as `tapebasis-wiki-sync` under the directory
-returned by `git rev-parse --git-dir`. Its contents are the `HEAD:docs/wiki` object name. Resolving the
-actual Git directory keeps this working in both a regular checkout and a linked worktree.
+identical to the last synced tree, which is recorded in
+`.git/tapebasis-wiki-sync` under the `HEAD:docs/wiki` object name.
 
 `.githooks/pre-commit` and `.githooks/pre-push` run the same script, so a commit
 from a terminal or an IDE is gated too. Install them once per clone with
@@ -287,22 +268,12 @@ python -m compileall -q src/tapebasis
 
 ## CI
 
-Three GitHub Actions workflows:
+Two GitHub Actions workflows:
 
 | Workflow | Purpose |
 | --- | --- |
-| `test.yml` | Install on Python 3.10–3.13, run the suite, build and install Python artifacts, run MCP and npm package checks, and check release metadata and documentation. No uploads |
-| `release.yml` | Validate on main and `v*` tags, build reusable release artifacts, then publish tag artifacts to PyPI, npm, GHCR and the MCP Registry after approval. Main-only `workflow_dispatch` recovery completes missing MCP metadata from a failed tag without touching packages |
-| `publish-image.yml` | Reuse `test.yml` for main and pull requests. The old main-image publisher has been removed; it makes no registry uploads |
-
-The tag publish job runs on GitHub-hosted Ubuntu with the pinned npm CLI bundled by Node.js 24. That
-runtime satisfies npm trusted publishing's minimum requirements without installing a floating CLI
-version during publication.
-
-The npm package is a dependency-free launcher for `uvx tapebasis`, not a separate TypeScript server.
-`npm test` exercises its argument forwarding, exit status, executable selection and signals. The pinned
-Node setup specifies only `node-version: "24"`; npm caching stays disabled by default because no cache
-input is declared. Releases, first-time account provisioning and recovery are in [Releasing](Releasing).
+| `test.yml` | Install on 3.10–3.13, run `pytest`, run the documentation gate, smoke-test the tool surface |
+| `publish-image.yml` | Build and publish the multi-arch image to `ghcr.io/<owner>/<repo>` |
 
 ## Editing these docs
 

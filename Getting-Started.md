@@ -7,26 +7,6 @@
 
 ## Install
 
-### PyPI or npm
-
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and run the Python distribution directly:
-
-```bash
-uvx tapebasis --help
-```
-
-With Node.js 18 or newer, the npm launcher runs that same `uvx tapebasis` command:
-
-```bash
-npx tapebasis --help
-```
-
-The launcher has no runtime dependencies of its own, forwards arguments and environment, and works over stdio. Set `TAPEBASIS_UVX` if uvx is not on the client's `PATH`. It prints an installation link when uv is missing. On Windows it invokes an executable directly, without a command shell.
-
-The `v1.0.0` wheel, sdist and npm launcher are published. `pip install tapebasis` and `uvx tapebasis` work directly. GHCR serves the `1.0.0` image for `linux/amd64` and `linux/arm64`. MCP Registry metadata is still being recovered from a partial release and will appear once the protected recovery workflow completes.
-
-### Checkout
-
 ```bash
 git clone https://github.com/giraygokirmak/tapebasis.git
 cd tapebasis
@@ -52,8 +32,7 @@ stdio is the default transport. The client spawns the process and talks over std
 {
   "mcpServers": {
     "tapebasis": {
-      "command": "npx",
-      "args": ["tapebasis"],
+      "command": "/absolute/path/to/.venv/bin/tapebasis",
       "env": {
         "MARKETAUX_API_TOKEN": "",     // optional; leave empty to use local scoring
       }
@@ -62,7 +41,7 @@ stdio is the default transport. The client spawns the process and talks over std
 }
 ```
 
-Alternatively, use `"command": "uvx", "args": ["tapebasis"]`, or the absolute path to the checkout's tapebasis executable. `npx` and `uvx` must be available in the client process's `PATH`; some GUI clients do not inherit your shell's `PATH`.
+Use an **absolute** path: MCP clients do not inherit your shell's `PATH`.
 
 ## Run over streamable HTTP
 
